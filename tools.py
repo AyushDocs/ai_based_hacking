@@ -2453,6 +2453,380 @@ def full_osint_scan(target: str, scan_type: str = "person") -> str:
 
 
 # ---------------------------------------------------------------------------
+# Quick Win Tools — Reverse Image, Email Header, Phone OSINT, Domain IP History
+# ---------------------------------------------------------------------------
+
+
+@tool
+def reverse_image_search(image_url: str) -> str:
+    """Reverse image search using Google and Yandex to find where an image appears online. Input is a direct image URL."""
+    results = [f"Reverse Image Search: {image_url}\n"]
+
+    # Google Reverse Image Search via SerpAPI
+    try:
+        from langchain_community.utilities import SerpAPIWrapper
+        search = SerpAPIWrapper()
+        google_results = search.run(f"reverse image search {image_url}")
+        if google_results and "no results" not in google_results.lower():
+            results.append("=== Google ===")
+            results.append(google_results[:2000])
+    except Exception as e:
+        results.append(f"=== Google === Error: {e}")
+
+    # Yandex Reverse Image Search
+    try:
+        yandex_url = f"https://yandex.com/images/search?rpt=imageview&url={image_url}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        }
+        resp = requests.get(yandex_url, headers=headers, timeout=10, allow_redirects=True)
+        if resp.status_code == 200:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(resp.text, "html.parser")
+            # Extract similar images and pages
+            tags = soup.find_all("a", class_="other-sites__link")
+            if tags:
+                results.append("\n=== Yandex Similar Pages ===")
+                for tag in tags[:10]:
+                    href = tag.get("href", "")
+                    title = tag.get("title", tag.get_text(strip=True))
+                    if href:
+                        results.append(f"  - {title}: {href[:120]}")
+            # Extract sites hosting the image
+            serp_items = soup.find_all("div", class_="serp-item")
+            if serp_items:
+                results.append("\n=== Yandex Sites Hosting Image ===")
+                for item in serp_items[:10]:
+                    link = item.find("a", class_="link")
+                    if link:
+                        results.append(f"  - {link.get('href', '')[:120]}")
+        else:
+            results.append(f"\n=== Yandex === HTTP {resp.status_code}")
+    except Exception as e:
+        results.append(f"\n=== Yandex === Error: {e}")
+
+    # TinEye (via direct request)
+    try:
+        tineye_url = f"https://tineye.com/search?url={image_url}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        }
+        resp = requests.get(tineye_url, headers=headers, timeout=10, allow_redirects=True)
+        if resp.status_code == 200:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(resp.text, "html.parser")
+            match_count = soup.find("span", class_="match-count")
+            if match_count:
+                results.append(f"\n=== TinEye === {match_count.get_text(strip=True)} matches found")
+            else:
+                results.append(f"\n=== TinEye === Page loaded (check manually: {tineye_url})")
+        else:
+            results.append(f"\n=== TinEye === HTTP {resp.status_code}")
+    except Exception as e:
+        results.append(f"\n=== TinEye === Error: {e}")
+
+    # EXIF metadata extraction (if it's a local-ish URL)
+    try:
+        img_resp = requests.get(image_url, timeout=10)
+        if img_resp.status_code == 200 and len(img_resp.content) > 100:
+            from PIL import Image
+            from PIL.ExifTags import TAGS
+            from io import BytesIO
+            img = Image.open(BytesIO(img_resp.content))
+            exif_data = img.getexif()
+            if exif_data:
+                results.append("\n=== EXIF Metadata ===")
+                for tag_id, value in exif_data.items():
+                    tag_name = TAGS.get(tag_id, tag_id)
+                    results.append(f"  {tag_name}: {value}")
+    except Exception:
+        pass
+
+    return "\n".join(results) if len(results) >1 else "No results found for this image."
+
+
+@tool
+def email_header_analysis(header_text: str) -> str:
+    """Analyze an email header for security insights: SPF/DKIM/DMARC, origin IP, forwarding, spoofing signs. Input is the raw email header text."""
+    result = ["Email Header Analysis\n"]
+
+    lines = header_text.strip().split("\n")
+    headers = {}
+    current_key = None
+    for line in lines:
+        if line.startswith((" ", "\t")) and current_key:
+            headers[current_key] += " " + line.strip()
+        elif ":" in line:
+            key, _, value = line.partition(":")
+            current_key = key.strip().lower()
+            headers[current_key] = value.strip()
+
+    # From / Return-Path
+    from_addr = headers.get("from", "N/A")
+    return_path = headers.get("return-path", "N/A")
+    reply_to = headers.get("reply-to", "N/A")
+    result.append(f"From: {from_addr}")
+    result.append(f"Return-Path: {return_path}")
+    result.append(f"Reply-To: {reply_to}")
+
+    if reply_to and reply_to != "N/A" and reply_to.lower() not in from_addr.lower():
+        result.append("  [!] WARNING: Reply-To differs from From — possible phishing")
+
+    # Received chains
+    received = [v for k, v in headers.items() if k == "received"]
+    if received:
+        result.append(f"\n--- Received Chain ({len(received)} hops) ---")
+        for i, r in enumerate(reversed(received)):
+            result.append(f"  Hop {i+1}: {r[:200]}")
+
+    # Extract origin IP
+    ip_pattern = r'\b(?:\d{1,3}\.){3}\d{1,3}\b'
+    all_text = header_text
+    ips = list(set(re.findall(ip_pattern, all_text)))
+    if ips:
+        result.append(f"\n--- IPs Found: {', '.join(ips[:10])} ---")
+
+    # SPF
+    auth_results = headers.get("authentication-results", "")
+    received_spf = headers.get("received-spf", "")
+    result.append(f"\n--- Authentication ---")
+    if "spf=pass" in auth_results.lower() or "spf=pass" in received_spf.lower():
+        result.append("  SPF: PASS")
+    elif "spf=fail" in auth_results.lower() or "spf=fail" in received_spf.lower():
+        result.append("  SPF: FAIL [!] — Possible spoofing")
+    elif "spf=softfail" in auth_results.lower():
+        result.append("  SPF: SOFTFAIL — Suspicious")
+    else:
+        result.append(f"  SPF: {received_spf or 'Not found'}")
+
+    # DKIM
+    if "dkim=pass" in auth_results.lower():
+        result.append("  DKIM: PASS")
+    elif "dkim=fail" in auth_results.lower():
+        result.append("  DKIM: FAIL [!]")
+    else:
+        result.append("  DKIM: Not found in headers")
+
+    # DMARC
+    dmarc = headers.get("arc-authentication-results", "")
+    if "dmarc=pass" in auth_results.lower() or "dmarc=pass" in dmarc.lower():
+        result.append("  DMARC: PASS")
+    elif "dmarc=fail" in auth_results.lower():
+        result.append("  DMARC: FAIL [!]")
+    else:
+        result.append("  DMARC: Not found")
+
+    # Message-ID domain
+    msg_id = headers.get("message-id", "")
+    if msg_id:
+        id_domain = re.search(r'@([a-zA-Z0-9.-]+)', msg_id)
+        if id_domain:
+            from_domain = re.search(r'@([a-zA-Z0-9.-]+)', from_addr)
+            if from_domain and id_domain.group(1) != from_domain.group(1):
+                result.append(f"\n  [!] Message-ID domain ({id_domain.group(1)}) differs from From domain ({from_domain.group(1)})")
+            result.append(f"  Message-ID domain: {id_domain.group(1)}")
+
+    # X-Mailer / User-Agent
+    x_mailer = headers.get("x-mailer", "") or headers.get("user-agent", "")
+    if x_mailer:
+        result.append(f"  X-Mailer: {x_mailer}")
+
+    # Spam score
+    x_spam = headers.get("x-spam-score", "") or headers.get("x-spam-status", "")
+    if x_spam:
+        result.append(f"  Spam Score: {x_spam}")
+
+    return "\n".join(result)
+
+
+@tool
+def phone_osint(phone_number: str) -> str:
+    """Full phone number OSINT: validation, carrier, location, timezone, linked social accounts. Input is a phone number with country code."""
+    result = [f"Phone OSINT: {phone_number}\n"]
+
+    # Basic validation and enrichment
+    try:
+        import phonenumbers
+        from phonenumbers import carrier as ph_carrier, geocoder, timezone as ph_tz
+    except ImportError:
+        return "Error: phonenumbers not installed. Run: pip install phonenumbers"
+
+    try:
+        parsed = phonenumbers.parse(phone_number, None)
+    except phonenumbers.NumberParseException as e:
+        return f"Error parsing phone number: {e}"
+
+    is_valid = phonenumbers.is_valid_number(parsed)
+    is_possible = phonenumbers.is_possible_number(parsed)
+    number_type = phonenumbers.number_type(parsed)
+    type_map = {
+        phonenumbers.PhoneNumberType.FIXED_LINE: "Fixed Line",
+        phonenumbers.PhoneNumberType.MOBILE: "Mobile",
+        phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE: "Fixed Line or Mobile",
+        phonenumbers.PhoneNumberType.TOLL_FREE: "Toll Free",
+        phonenumbers.PhoneNumberType.PREMIUM_RATE: "Premium Rate",
+        phonenumbers.PhoneNumberType.VOIP: "VoIP",
+        phonenumbers.PhoneNumberType.PERSONAL_NUMBER: "Personal Number",
+        phonenumbers.PhoneNumberType.PAGER: "Pager",
+        phonenumbers.PhoneNumberType.UNKNOWN: "Unknown",
+    }
+
+    e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+    intl = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+    national = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.NATIONAL)
+
+    result.append("=== Validation ===")
+    result.append(f"  Valid: {is_valid}")
+    result.append(f"  Possible: {is_possible}")
+    result.append(f"  Type: {type_map.get(number_type, 'Unknown')}")
+    result.append(f"  E.164: {e164}")
+    result.append(f"  International: {intl}")
+    result.append(f"  National: {national}")
+
+    carrier_name = ph_carrier.name_for_number(parsed, "en")
+    result.append(f"  Carrier: {carrier_name or 'Unknown'}")
+
+    location = geocoder.description_for_number(parsed, "en")
+    if location:
+        result.append(f"  Location: {location}")
+
+    tz_list = ph_tz.time_zones_for_number(parsed)
+    if tz_list:
+        result.append(f"  Timezone: {', '.join(tz_list[:3])}")
+
+    # Social account discovery via username-style search
+    result.append("\n=== Social Account Discovery ===")
+    # Convert phone to username variants
+    digits = re.sub(r'[^\d]', '', phone_number)
+    username_variants = list(set([
+        digits,
+        digits[-10:],  # last 10 digits
+        digits[-8:],   # last 8 digits
+    ]))
+
+    social_platforms = [
+        ("Telegram", f"https://t.me/{digits}"),
+        ("Instagram", f"https://www.instagram.com/{digits}/"),
+    ]
+
+    for platform, url in social_platforms:
+        try:
+            resp = requests.head(url, timeout=5, allow_redirects=True)
+            if resp.status_code == 200:
+                result.append(f"  [FOUND] {platform}: {url}")
+        except Exception:
+            pass
+
+    # Check if number is on WhatsApp (via lookup services)
+    try:
+        # NumVerify free lookup (if key available)
+        nv_key = os.environ.get("NUMVERIFY_API_KEY", "")
+        if nv_key:
+            nv_url = f"http://apilayer.net/api/validate?access_key={nv_key}&number={e164}"
+            resp = requests.get(nv_url, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("valid"):
+                    result.append(f"  Carrier (NumVerify): {data.get('carrier', 'N/A')}")
+                    result.append(f"  Line Type: {data.get('line_type', 'N/A')}")
+    except Exception:
+        pass
+
+    # Breach check (if HIBP key available)
+    hibp_key = os.environ.get("HIBP_API_KEY", "")
+    if hibp_key:
+        try:
+            headers = {"User-Agent": "OSINTAgent", "hibp-api-key": hibp_key}
+            resp = requests.get(
+                f"https://haveibeenpwned.com/api/v3/breachedaccount/{e164}",
+                headers=headers, timeout=10
+            )
+            if resp.status_code == 200:
+                breaches = resp.json()
+                result.append(f"\n=== Breaches ===")
+                for b in breaches[:5]:
+                    result.append(f"  - {b['Name']} ({b['BreachDate']}): {b.get('DataClasses', [])}")
+            elif resp.status_code == 404:
+                result.append(f"\n=== Breaches === No breaches found")
+        except Exception:
+            pass
+
+    return "\n".join(result)
+
+
+@tool
+def domain_ip_history(domain: str) -> str:
+    """Get domain IP history, DNS evolution, and infrastructure changes over time. Input is a domain name."""
+    result = [f"Domain IP History: {domain}\n"]
+
+    # Current DNS
+    try:
+        ips = socket.gethostbyname_ex(domain)[2]
+        result.append(f"=== Current IPs === {', '.join(ips)}")
+    except Exception as e:
+        result.append(f"=== Current IPs === Error: {e}")
+
+    # DNS history via SecurityTrails (free API)
+    try:
+        url = f"https://api.securitytrails.com/v1/domain/{domain}/dns"
+        # Free tier doesn't need key for basic lookups
+        resp = requests.get(url, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            records = data.get("records", [])
+            if records:
+                result.append(f"\n=== DNS History ({len(records)} records) ===")
+                for r in records[:20]:
+                    ip = r.get("ip", "N/A")
+                    first = r.get("first_seen", "N/A")
+                    last = r.get("last_seen", "N/A")
+                    result.append(f"  {ip} | {first} - {last}")
+    except Exception:
+        pass
+
+    # Wayback Machine CDX API for historical IPs
+    try:
+        cdx_url = f"https://web.archive.org/cdx/search/cdx?url={domain}&output=json&limit=5"
+        resp = requests.get(cdx_url, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            if len(data) >1:
+                result.append(f"\n=== Wayback Machine Snapshots ===")
+                for row in data[1:6]:
+                    timestamp = row[1] if len(row) >1 else "N/A"
+                    original = row[2] if len(row) > 2 else "N/A"
+                    result.append(f"  {timestamp}: {original}")
+    except Exception:
+        pass
+
+    # Reverse DNS for each current IP
+    result.append(f"\n=== Reverse DNS ===")
+    for ip in ips[:5]:
+        try:
+            hostname = socket.gethostbyaddr(ip)[0]
+            result.append(f"  {ip} -> {hostname}")
+        except Exception:
+            result.append(f"  {ip} -> (no reverse DNS)")
+
+    # DNS records with timestamps
+    try:
+        import dns.resolver
+        for rtype in ["A", "AAAA", "MX", "NS", "TXT"]:
+            try:
+                answers = dns.resolver.resolve(domain, rtype)
+                for rdata in answers:
+                    result.append(f"  {rtype}: {rdata}")
+            except Exception:
+                pass
+    except ImportError:
+        pass
+
+    return "\n".join(result)
+
+
+# ---------------------------------------------------------------------------
 # Collection of all tools
 # ---------------------------------------------------------------------------
 
@@ -2524,4 +2898,9 @@ ALL_TOOLS = [
     certificate_monitor,
     # Autonomous scan
     full_osint_scan,
+    # Quick Win Tools
+    reverse_image_search,
+    email_header_analysis,
+    phone_osint,
+    domain_ip_history,
 ]
