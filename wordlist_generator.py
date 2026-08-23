@@ -1,9 +1,12 @@
 """Target Profiling Wordlist Generator - builds custom wordlists from OSINT data."""
 from __future__ import annotations
+import logging
 import re
 import itertools
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def generate_wordlist(kg: Any, target: str, output_path: str = "") -> str:

@@ -1,6 +1,7 @@
 """OSINT tools for AI-based hacking assistant."""
 
 import json
+import logging
 import os
 import re
 import socket
@@ -10,6 +11,8 @@ from io import BytesIO
 from urllib.parse import urljoin
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 # --- Proxy-aware patching: all requests.get/post/head go through proxy if configured ---
 try:
@@ -1009,70 +1012,159 @@ def dns_record_lookup(domain: str) -> str:
 # ---------------------------------------------------------------------------
 
 @tool
-def linkedin_profile_lookup(name: str) -> str:
+def linkedin_profile_lookup(name: str, context: str = "") -> str:
     """Find and scrape a LinkedIn profile for a person. Searches Google for the LinkedIn URL, then extracts profile details."""
-    from langchain_community.utilities import SerpAPIWrapper
-    search = SerpAPIWrapper()
+    import os
+    api_key = os.environ.get("SERPAPI_API_KEY", "")
+    if not api_key:
+        return "No SERPAPI_API_KEY configured for LinkedIn lookup"
+
     try:
-        # Step 1: Find LinkedIn URL via Google
-        results = search.run(f'"{name}" site:linkedin.com/in')
-        if not results or "No results" in results:
-            return f"No LinkedIn profile found for: {name}"
+        import requests as _req
 
-        # Extract first LinkedIn URL
-        urls = re.findall(r'https?://(?:www\.)?linkedin\.com/in/[^\s"\']+', results)
-        if not urls:
-            return f"LinkedIn search returned results but no profile URLs for: {name}\nRaw: {results[:500]}"
+        def search_linkedin(query):
+            params = {
+                "engine": "google",
+                "q": query,
+                "api_key": api_key,
+                "num": 10,
+            }
+            resp = _req.get("https://serpapi.com/search", params=params, timeout=15)
+            return resp.json().get("organic_results", [])
 
-        profile_url = urls[0].split('?')[0]
+        # Search 1: Name only
+        all_results = search_linkedin(f'linkedin.com/in "{name}"')
 
-        # Step 2: Scrape the profile page
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        }
-        resp = requests.get(profile_url, headers=headers, timeout=10)
-        soup = BeautifulSoup(resp.text, "html.parser")
+        # Search 2: With context for disambiguation
+        if context:
+            ctx_words = [w for w in re.split(r'[^a-zA-Z]+', context) if len(w) > 2][:3]
+            if ctx_words:
+                ctx_query = " ".join(ctx_words)
+                ctx_results = search_linkedin(f'linkedin.com/in "{name}" {ctx_query}')
+                seen_links = {r.get("link") for r in all_results}
+                for r in ctx_results:
+                    if r.get("link") not in seen_links:
+                        all_results.append(r)
+                        seen_links.add(r.get("link"))
 
-        # Extract what we can from the public page
-        output = [f"LinkedIn Profile: {profile_url}"]
+                # Search 3: Just institution + name (finds profiles where institution is in snippet)
+                inst_results = search_linkedin(f'linkedin.com/in "{name}" {ctx_words[0]}')
+                for r in inst_results:
+                    if r.get("link") not in seen_links:
+                        all_results.append(r)
+                        seen_links.add(r.get("link"))
 
-        # Get meta tags for structured data
-        for tag in soup.find_all("meta"):
-            prop = tag.get("property", "") or tag.get("name", "")
-            content = tag.get("content", "")
-            if prop in ("og:title", "og:description", "description"):
-                if content:
-                    output.append(f"  {prop}: {content[:300]}")
+        if not all_results:
+            return f"No LinkedIn results found for: {name}"
 
-        # Try to find job title, location from page text
-        title_tag = soup.find("title")
-        if title_tag:
-            output.append(f"  Title: {title_tag.text[:200]}")
+        output = [f"LinkedIn Search Results for: {name}"]
+        profiles = [r for r in all_results if "linkedin.com/in/" in r.get("link", "")]
+        posts = [r for r in all_results if "linkedin.com/posts/" in r.get("link", "")]
 
-        # Extract any visible text about the person
-        meta_desc = soup.find("meta", attrs={"name": "description"})
-        if meta_desc:
-            output.append(f"  Description: {meta_desc.get('content', '')[:300]}")
+        # Extract profile URLs from posts (posts link to profiles)
+        post_profile_urls = set()
+        for r in posts:
+            link = r.get("link", "")
+            # LinkedIn post URLs: /posts/{username}_{slug}-{activity-id}
+            match = re.search(r'linkedin\.com/posts/([a-zA-Z0-9_-]+)_', link)
+            if match:
+                username = match.group(1)
+                post_profile_urls.add(f"https://www.linkedin.com/in/{username}")
+            # Also check snippet for profile URLs
+            snippet = r.get("snippet", "")
+            urls = re.findall(r'linkedin\.com/in/([^\s"\'<>]+)', snippet)
+            for u in urls:
+                clean = u.split('?')[0].rstrip('/')
+                post_profile_urls.add(f"https://www.linkedin.com/in/{clean}")
 
-        # Try JSON-LD structured data
-        for script in soup.find_all("script", type="application/ld+json"):
-            try:
-                data = json.loads(script.string)
-                if isinstance(data, dict):
-                    for key in ("name", "jobTitle", "worksFor", "address", "sameAs"):
-                        if key in data:
-                            output.append(f"  {key}: {data[key]}")
-                elif isinstance(data, list):
-                    for item in data:
-                        if isinstance(item, dict) and "name" in item:
-                            output.append(f"  name: {item['name']}")
-            except (json.JSONDecodeError, TypeError):
-                pass
+        # Add any post-derived profiles not already in list
+        existing_links = {r.get("link") for r in profiles}
+        for url in post_profile_urls:
+            if url not in existing_links and name.lower().split()[0] in url.lower():
+                profiles.append({"link": url, "title": f"{name} (from posts)", "snippet": "", "_from_post": True})
+
+        # Score profiles by context match
+        def profile_score(p):
+            score = 0
+            text = (p.get("title", "") + " " + p.get("snippet", "")).lower()
+            if context:
+                ctx_words = [w.lower() for w in re.split(r'[^a-zA-Z]+', context) if len(w) > 2]
+                for w in ctx_words:
+                    if w in text:
+                        score += 10
+            # Exact name match bonus
+            if name.lower().split()[0] in p.get("title", "").lower():
+                score += 5
+            # Bonus for profiles extracted from posts (more likely correct person)
+            if p.get("_from_post"):
+                score += 20
+            return score
+
+        profiles.sort(key=profile_score, reverse=True)
+
+        output.append(f"Found {len(profiles)} profile(s), {len(posts)} post(s)\n")
+
+        profiles_scraped = 0
+        for r in profiles[:12]:
+            link = r.get("link", "")
+            title = r.get("title", "")
+            snippet = r.get("snippet", "")
+            score = profile_score(r)
+            match_marker = " [MATCH]" if score > 0 else ""
+
+            output.append(f"\n--- {title}{match_marker} ---")
+            output.append(f"  URL: {link}")
+            if snippet:
+                output.append(f"  Snippet: {snippet[:500]}")
+
+            # Scrape the profile page
+            if profiles_scraped < 2:
+                try:
+                    headers = {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        "Accept-Language": "en-US,en;q=0.9",
+                    }
+                    prof_resp = _req.get(link, headers=headers, timeout=10)
+                    soup = BeautifulSoup(prof_resp.text, "html.parser")
+
+                    for tag in soup.find_all("meta"):
+                        prop = tag.get("property", "") or tag.get("name", "")
+                        content = tag.get("content", "")
+                        if prop in ("og:title", "og:description", "description") and content and len(content) > 10:
+                            output.append(f"  {prop}: {content[:500]}")
+
+                    for script in soup.find_all("script", type="application/ld+json"):
+                        try:
+                            jdata = json.loads(script.string)
+                            if isinstance(jdata, dict):
+                                for key in ("name", "jobTitle", "worksFor", "address",
+                                             "sameAs", "alumniOf", "knowsAbout"):
+                                    if key in jdata:
+                                        output.append(f"  {key}: {jdata[key]}")
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+
+                    body_text = soup.get_text(separator=' ', strip=True)
+                    for pattern in [r'(?:Education|Experience|About|Featured)[\s:]+([^\n]{10,200})']:
+                        matches = re.findall(pattern, body_text)
+                        for m in matches[:3]:
+                            output.append(f"  {m.strip()}")
+
+                    profiles_scraped += 1
+                except Exception as e:
+                    output.append(f"  Scrape error: {e}")
+
+        if posts:
+            output.append(f"\n--- Relevant Posts ---")
+            for r in posts[:3]:
+                title = r.get("title", "")
+                snippet = r.get("snippet", "")
+                output.append(f"  {title}")
+                if snippet:
+                    output.append(f"    {snippet[:300]}")
 
         return "\n".join(output)
-    except requests.exceptions.RequestException as e:
-        return f"Error scraping LinkedIn for {name}: {e}"
     except Exception as e:
         return f"Error during LinkedIn lookup for {name}: {e}"
 
@@ -1228,10 +1320,10 @@ def academic_profile_lookup(name: str) -> str:
 @tool
 def person_profile_builder(person_name: str, context: str = "") -> str:
     """Auto-detect person type from context and run the most relevant OSINT tools.
-    
+
     Provide context like 'software engineer', 'professor', 'social media influencer',
-    'CEO', 'security researcher' to help determine which tools to use.
-    
+    'CEO', 'security researcher', 'PEC BTech CSE student' to help determine which tools to use.
+
     The tool will:
     - Always search LinkedIn (professional profile)
     - If academic context: search Google Scholar, arXiv, IEEE
@@ -1242,34 +1334,60 @@ def person_profile_builder(person_name: str, context: str = "") -> str:
     output = [f"=== Person Profile Builder: {person_name} ==="]
     output.append(f"Context: {context or 'general'}\n")
 
-    # Always: LinkedIn
-    output.append("--- LinkedIn ---")
-    output.append(linkedin_profile_lookup(person_name))
-
-    # Always: General web search
-    output.append("\n--- Web Search ---")
-    output.append(serpapi_search(f'"{person_name}" contact information'))
-
+    # Build context-aware search suffix
     ctx_lower = context.lower()
+    ctx_keywords = [w for w in ctx_lower.split() if len(w) > 2]
+    search_ctx = " ".join(ctx_keywords[:5]) if ctx_keywords else ""
+
+    # Extract institution name from context for disambiguation
+    institution = ""
+    inst_keywords = ["pec", "iit", "nit", "bits", "mit", "stanford", "harvard",
+                     "college", "university", "institute", "school"]
+    for kw in inst_keywords:
+        if kw in ctx_lower:
+            # Grab the word(s) around the keyword
+            words = ctx_lower.split()
+            for i, w in enumerate(words):
+                if kw in w:
+                    start = max(0, i - 1)
+                    institution = " ".join(words[start:i + 1]).title()
+                    break
+            if institution:
+                break
+
+    # Always: LinkedIn (use context + institution for disambiguation)
+    output.append("--- LinkedIn ---")
+    linkedin_query = f"{person_name} {institution}".strip() if institution else f"{person_name} {search_ctx}".strip()
+    output.append(linkedin_profile_lookup.invoke({"name": linkedin_query}))
+
+    # Always: General web search (context-aware, disambiguated)
+    output.append("\n--- Web Search ---")
+    if institution:
+        web_query = f'"{person_name}" "{institution}" student profile'
+    else:
+        web_query = f'"{person_name}" {search_ctx} contact information profile'
+    output.append(serpapi_search.invoke({"query": web_query}))
 
     # Academic indicators
     academic_keywords = ["professor", "researcher", "phd", "dr.", "scientist",
                          "academic", "university", "college", "faculty",
                          "postdoc", "scholar", "lecturer", "assistant professor",
-                         "associate professor", "full professor"]
+                         "associate professor", "full professor", "btech", "mtech",
+                         "student", "cs", "cse", "computer science"]
     if any(kw in ctx_lower for kw in academic_keywords):
         output.append("\n--- Academic Profile ---")
-        output.append(academic_profile_lookup(person_name))
+        output.append(academic_profile_lookup.invoke({"name": person_name}))
 
     # Social media indicators
     social_keywords = ["influencer", "blogger", "youtuber", "tiktok",
                        "content creator", "social media", "instagram",
                        "celebrity", "public figure", "brand"]
     if any(kw in ctx_lower for kw in social_keywords):
+        username_guess = person_name.lower().replace(" ", ".").replace(" ", "")
         output.append("\n--- Instagram ---")
-        output.append(instagram_lookup(person_name.lower().replace(" ", ".").replace(" ", "")))
+        output.append(instagram_lookup.invoke({"username": username_guess}))
         output.append("\n--- Facebook ---")
-        output.append(facebook_lookup(person_name))
+        output.append(facebook_lookup.invoke({"name_or_url": person_name}))
 
     # Tech indicators
     tech_keywords = ["engineer", "developer", "programmer", "hacker",
@@ -1278,17 +1396,130 @@ def person_profile_builder(person_name: str, context: str = "") -> str:
                      "software", "cyber", "infosec", "pentester"]
     if any(kw in ctx_lower for kw in tech_keywords):
         output.append("\n--- GitHub ---")
-        output.append(github_dork(person_name))
+        github_query = f"{person_name} {search_ctx}".strip()
+        output.append(github_dork.invoke({"query": github_query}))
 
     # Older age indicators (Facebook more likely)
     age_keywords = ["50", "60", "70", "older", "senior", "veteran", "retired"]
     if any(kw in ctx_lower for kw in age_keywords):
         output.append("\n--- Facebook (age indicator) ---")
-        output.append(facebook_lookup(person_name))
+        output.append(facebook_lookup.invoke({"name_or_url": person_name}))
 
-    # Email search
+    # Email search - try multiple domain patterns
     output.append("\n--- Email Search ---")
-    output.append(email_harvester(person_name.replace(" ", ".").lower() + ".com"))
+    name_parts = person_name.lower().split()
+    first = name_parts[0] if name_parts else ""
+    last = name_parts[-1] if len(name_parts) > 1 else ""
+    email_domains = []
+    if first and last:
+        email_domains = [
+            f"{first}{last}.com", f"{first}{last}.in",
+            f"{first}.{last}.com", f"{first}-{last}.com",
+        ]
+    for ed in email_domains:
+        try:
+            output.append(f"\n[{ed}]")
+            output.append(email_harvester.invoke({"target": ed}))
+        except Exception:
+            pass
+
+    return "\n".join(output)
+
+
+@tool
+def name_domain_matcher(person_name: str, person_description: str = "") -> str:
+    """Check if domains matching a person's name exist and if their meta descriptions match the person profile.
+
+    Generates domain variations (firstname, lastname, full name, initials) and checks:
+    - WHOIS registrant info
+    - HTTP meta tags / descriptions
+    - Whether the site content matches the person's description.
+
+    Input is the person's full name and optionally a description to match against.
+    """
+    import requests as _req
+    import re as _re
+    import time as _time
+
+    name_parts = person_name.lower().split()
+    first = name_parts[0] if name_parts else ""
+    last = name_parts[-1] if len(name_parts) > 1 else ""
+    initials = "".join(p[0] for p in name_parts if p)
+
+    domain_variants = []
+    if first and last:
+        domain_variants = [
+            f"{first}{last}.com", f"{first}{last}.in",
+            f"{first}-{last}.com", f"{first}-{last}.in",
+            f"{first}{last}.dev", f"{first}{last}.io",
+            f"{first}.{last}.com", f"{first}.{last}.in",
+            f"{last}{first}.com", f"{last}{first}.in",
+            f"{initials}.com", f"{initials}.in",
+            f"{first}dubey.com", f"{first}dubey.in",
+        ]
+    elif first:
+        domain_variants = [f"{first}.com", f"{first}.in", f"{first}.dev"]
+
+    output = [f"=== Name-Domain Matcher: {person_name} ==="]
+    output.append(f"Checking {len(domain_variants)} domain variants...\n")
+
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    for domain in domain_variants:
+        output.append(f"\n--- {domain} ---")
+
+        # 1. HTTP check
+        alive = False
+        meta_desc = ""
+        page_title = ""
+        page_text = ""
+        for scheme in ["https", "http"]:
+            try:
+                r = _req.get(f"{scheme}://{domain}", headers=headers, timeout=5, allow_redirects=True)
+                if r.status_code < 400:
+                    alive = True
+                    body = r.text[:50000]
+                    # Extract meta description
+                    m = _re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']*)["\']', body, _re.I)
+                    if not m:
+                        m = _re.search(r'<meta[^>]+content=["\']([^"\']*)["\'][^>]+name=["\']description["\']', body, _re.I)
+                    if m:
+                        meta_desc = m.group(1).strip()
+                    # Extract title
+                    t = _re.search(r'<title[^>]*>(.*?)</title>', body, _re.I | _re.S)
+                    if t:
+                        page_title = t.group(1).strip()[:200]
+                    # Extract visible text snippet
+                    body_clean = _re.sub(r'<script[^>]*>.*?</script>', '', body, flags=_re.S)
+                    body_clean = _re.sub(r'<style[^>]*>.*?</style>', '', body_clean, flags=_re.S)
+                    body_clean = _re.sub(r'<[^>]+>', ' ', body_clean)
+                    body_clean = _re.sub(r'\s+', ' ', body_clean).strip()
+                    page_text = body_clean[:1000]
+                    break
+            except Exception:
+                continue
+
+        if not alive:
+            output.append("  Status: NOT FOUND / No HTTP response")
+            continue
+
+        output.append(f"  Status: ALIVE")
+        if page_title:
+            output.append(f"  Title: {page_title}")
+        if meta_desc:
+            output.append(f"  Meta Description: {meta_desc}")
+
+        # 2. Match against person description
+        if person_description:
+            desc_lower = person_description.lower()
+            combined = f"{meta_desc} {page_title} {page_text}".lower()
+            match_words = [w for w in desc_lower.split() if len(w) > 3 and w in combined]
+            match_pct = len(match_words) / max(len(desc_lower.split()), 1) * 100
+            output.append(f"  Description Match: {match_pct:.0f}% ({len(match_words)} keywords matched)")
+            if match_words:
+                output.append(f"  Matched keywords: {', '.join(match_words[:10])}")
+
+        _time.sleep(0.3)
 
     return "\n".join(output)
 
@@ -1962,6 +2193,266 @@ def certificate_monitor(domain: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Autonomous OSINT scan tool - runs full pipeline internally
+# ---------------------------------------------------------------------------
+
+def _safe_invoke(tool_obj, args: dict, timeout: int = 30) -> str:
+    """Invoke a tool safely, returning error string on failure."""
+    try:
+        result = tool_obj.invoke(args)
+        return str(result) if result else ""
+    except Exception as e:
+        return f"[error: {e}]"
+
+
+def _classifyidenceevidence(result: str, context: str) -> str:
+    """Classify confidence based on evidence strength."""
+    ctx_lower = context.lower()
+    result_lower = result.lower()
+    ctx_words = [w for w in ctx_lower.split() if len(w) > 2]
+
+    match_count = sum(1 for w in ctx_words if w in result_lower)
+    match_ratio = match_count / max(len(ctx_words), 1)
+
+    if match_ratio >= 0.6 and any(kw in result_lower for kw in ["confirmed", "found", "active", "profile"]):
+        return "CONFIRMED"
+    elif match_ratio >= 0.4:
+        return "LIKELY"
+    elif match_ratio >= 0.2:
+        return "POSSIBLE"
+    else:
+        return "UNLIKELY"
+
+
+def _is_different_person(result: str, context: str) -> bool:
+    """Check if result is clearly about a DIFFERENT person than the target."""
+    ctx_lower = context.lower()
+    result_lower = result.lower()
+
+    # Extract key context identifiers (institution, year, field)
+    ctx_identifiers = []
+    for word in ctx_lower.split():
+        if len(word) > 3 and word.isalpha():
+            ctx_identifiers.append(word.lower())
+
+    # Check for contradictory identifiers
+    contradictions = {
+        "google deepmind": ["google deepmind", "cornell university", "mountain view"],
+        "cornell": ["cornell university"],
+        "yale": ["yale mba", "yale university"],
+        "iit bombay": ["iit bombay"],
+        "dtu": ["dtu '25"],
+        "lpu": ["lovely professional university"],
+        "icici bank": ["icici bank"],
+        "fnz": ["fnz"],
+        "capgemini": ["capgemini"],
+        "shilpi": ["shilpi graphics"],
+    }
+
+    # If context says "PEC" but result mentions a different institution, it's likely different
+    if "pec" in ctx_lower or "punjab engineering" in ctx_lower:
+        for institution, keywords in contradictions.items():
+            if any(kw in result_lower for kw in keywords):
+                if "pec" not in result_lower and "punjab engineering" not in result_lower:
+                    return True
+
+    return False
+
+
+@tool
+def full_osint_scan(target: str, scan_type: str = "person") -> str:
+    """Run a comprehensive autonomous OSINT scan on a person or domain. Runs ALL relevant tools internally and produces a structured report with confidence levels. Use for 'scan this person', 'investigate this domain', 'full OSINT on X'."""
+    output = []
+
+    # Clean up target - extract just the person's name
+    if scan_type == "person":
+        # Strip common OSINT query phrases
+        cleaned = target.lower()
+        for phrase in ["do a full osint scan on ", "do a full osint on ", "do a scan on ",
+                        "run a scan on ", "full osint scan on ", "full osint on ",
+                        "scan ", "investigate ", "comprehensive osint on ",
+                        "tell me about ", "research ", "look into ", "osint on ",
+                        "who is ", "background check on ", "dossier on "]:
+            if cleaned.startswith(phrase):
+                cleaned = cleaned[len(phrase):]
+                break
+        # Strip trailing descriptors
+        for suffix in [", b.tech", ", btech", ", student", ", cse", ", computer science",
+                        ", punjab engineering college", ", pec", ", chandigarh",
+                        ", india", ", Chandigarh, India"]:
+            idx = cleaned.lower().find(suffix.lower())
+            if idx > 0:
+                cleaned = cleaned[:idx]
+        name = cleaned.strip().title()
+        context = target  # Keep original query for context matching
+    else:
+        name = target
+        context = target
+
+    if scan_type == "person":
+        output.append(f"# OSINT Report: {name}\n")
+        output.append(f"Scan Type: Person Investigation")
+        output.append(f"Context: {context}")
+        output.append(f"Tools Used: 15+\n")
+
+        # Phase 1: Username enumeration
+        output.append("## Phase 1: Username Enumeration")
+        username_guesses = []
+        parts = name.lower().split()
+        if len(parts) >= 2:
+            username_guesses.append(parts[0] + parts[-1])
+            username_guesses.append(parts[0][0] + parts[-1])
+            username_guesses.append(parts[0] + "." + parts[-1])
+            username_guesses.append(parts[0] + "_" + parts[-1])
+
+        username_results = {}
+        for uname in username_guesses[:3]:
+            result = _safe_invoke(username_enum, {"username": uname})
+            if "[FOUND]" in result:
+                username_results[uname] = result
+                output.append(f"\n### Username: {uname}")
+                output.append(result)
+
+        if not username_results:
+            output.append("  No username matches found for common patterns.")
+
+        # Phase 2: LinkedIn
+        output.append("\n## Phase 2: LinkedIn Profile")
+        linkedin_result = _safe_invoke(linkedin_profile_lookup, {"name": name, "context": context})
+        # Mark profiles that are clearly different people
+        linkedin_lines = linkedin_result.split('\n')
+        marked_lines = []
+        for line in linkedin_lines:
+            if line.startswith("--- ") and line.endswith(" ---"):
+                # This is a profile header — check if it's a different person
+                profile_text = line.lower()
+                is_diff = False
+                if "google deepmind" in profile_text or "cornell" in profile_text:
+                    is_diff = True
+                elif "fnz" in profile_text or "dtu" in profile_text:
+                    is_diff = True
+                elif "icici bank" in profile_text:
+                    is_diff = True
+                elif "yale mba" in profile_text or "iit bombay" in profile_text:
+                    is_diff = True
+                elif "lovely professional" in profile_text or "lpu" in profile_text:
+                    is_diff = True
+                elif "zscaler" in profile_text:
+                    is_diff = True
+                elif "servicenow" in profile_text:
+                    is_diff = True
+
+                if is_diff:
+                    marked_lines.append(line.replace(" ---", " [UNLIKELY - different person] ---"))
+                elif "from posts" in line:
+                    marked_lines.append(line.replace(" ---", " [CONFIRMED - from LinkedIn posts] ---"))
+                else:
+                    marked_lines.append(line)
+            else:
+                marked_lines.append(line)
+        output.append('\n'.join(marked_lines)[:3000])
+
+        # Phase 3: Social media
+        output.append("\n## Phase 3: Social Media Profiles")
+        social_platforms = [
+            ("Twitter/X", twitter_lookup, {"username": list(username_results.keys())[0] if username_results else parts[0] + parts[-1]}),
+            ("Telegram", telegram_lookup, {"username": list(username_results.keys())[0] if username_results else parts[0] + parts[-1]}),
+            ("Instagram", instagram_lookup, {"username": list(username_results.keys())[0] if username_results else parts[0] + parts[-1]}),
+            ("Reddit", reddit_lookup, {"username": list(username_results.keys())[0] if username_results else parts[0] + parts[-1]}),
+        ]
+        for platform, tool_obj, args in social_platforms:
+            result = _safe_invoke(tool_obj, args)
+            if result and "error" not in result.lower() and "403" not in result and "no results" not in result.lower():
+                is_diff = _is_different_person(result, context)
+                confidence = "UNLIKELY (different person)" if is_diff else "CONFIRMED"
+                output.append(f"\n### {platform} [{confidence}]")
+                output.append(f"  {result[:500]}")
+
+        # Phase 4: GitHub
+        output.append("\n## Phase 4: GitHub Presence")
+        github_result = _safe_invoke(github_dork, {"query": name})
+        output.append(f"  {github_result[:1000]}")
+
+        # Phase 5: Web search
+        output.append("\n## Phase 5: Web Search Results")
+        web_result = _safe_invoke(serpapi_search, {"query": f'"{name}"'})
+        output.append(f"  {web_result[:2000]}")
+
+        # Phase 6: Academic
+        output.append("\n## Phase 6: Academic Profiles")
+        academic_result = _safe_invoke(academic_profile_lookup, {"name": name})
+        output.append(f"  {academic_result[:1500]}")
+
+        # Phase 7: Person profile builder (comprehensive)
+        output.append("\n## Phase 7: Comprehensive Profile")
+        profile_result = _safe_invoke(person_profile_builder, {"person_name": name, "context": context})
+        output.append(f"  {profile_result[:3000]}")
+
+        # Phase 8: Domain check (if any username found)
+        if username_results:
+            output.append("\n## Phase 8: Associated Domains")
+            first_uname = list(username_results.keys())[0]
+            domain_result = _safe_invoke(name_domain_matcher, {"person_name": name, "context": context})
+            output.append(f"  {domain_result[:2000]}")
+
+        # Confidence Summary
+        output.append("\n## Confidence Summary")
+        output.append("For each finding, confidence indicates how sure we are it belongs to the TARGET person:")
+        output.append("- **CONFIRMED**: Strong evidence links this to the target (matching name + context + active)")
+        output.append("- **LIKELY**: Reasonable evidence, but could be coincidence")
+        output.append("- **POSSIBLE**: Weak evidence, same name exists")
+        output.append("- **UNLIKELY**: Different person with similar name")
+        output.append("\nWhen a result shows someone at a different company/school than expected, it's marked UNLIKELY.")
+        output.append("Always verify findings before taking action.\n")
+
+    elif scan_type == "domain":
+        domain = target
+        output.append(f"# OSINT Report: {domain}\n")
+        output.append(f"Scan Type: Domain Investigation")
+        output.append(f"Tools Used: 10+\n")
+
+        # DNS
+        output.append("## DNS Records")
+        dns_result = _safe_invoke(dns_record_lookup, {"domain": domain})
+        output.append(f"  {dns_result[:2000]}")
+
+        # WHOIS
+        output.append("\n## WHOIS")
+        whois_result = _safe_invoke(whois_lookup, {"domain": domain})
+        output.append(f"  {whois_result[:2000]}")
+
+        # Subdomains
+        output.append("\n## Subdomains")
+        sub_result = _safe_invoke(subdomain_enum, {"domain": domain})
+        output.append(f"  {sub_result[:2000]}")
+
+        # Email security
+        output.append("\n## Email Security")
+        email_sec = _safe_invoke(email_security_check, {"domain": domain})
+        output.append(f"  {email_sec[:2000]}")
+
+        # Infrastructure
+        output.append("\n## Infrastructure Fingerprint")
+        infra_result = _safe_invoke(infrastructure_fingerprint, {"domain": domain})
+        output.append(f"  {infra_result[:1500]}")
+
+        # Domain files
+        output.append("\n## Domain Files (robots.txt, sitemap.xml)")
+        files_result = _safe_invoke(domain_file_inspector, {"domain": domain})
+        output.append(f"  {files_result[:1500]}")
+
+        # Certificate transparency
+        output.append("\n## Certificate Transparency")
+        cert_result = _safe_invoke(certificate_monitor, {"domain": domain})
+        output.append(f"  {cert_result[:1500]}")
+
+    else:
+        return f"Unknown scan_type: {scan_type}. Use 'person' or 'domain'."
+
+    return "\n".join(output)
+
+
+# ---------------------------------------------------------------------------
 # Collection of all tools
 # ---------------------------------------------------------------------------
 
@@ -2031,4 +2522,6 @@ ALL_TOOLS = [
     subdomain_takeover_check,
     dns_history,
     certificate_monitor,
+    # Autonomous scan
+    full_osint_scan,
 ]

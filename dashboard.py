@@ -21,7 +21,7 @@ def get_kg():
 def get_mem():
     global _mem
     if _mem is None:
-        from agent import get_memory
+        from osint_agent import get_memory
         _mem = get_memory()
     return _mem
 
@@ -69,10 +69,10 @@ def index():
     content = f"""
     <div class="card"><h2>Knowledge Graph Summary</h2>
     <table>
-    <tr><th>Nodes</th><td>{summary.get('num_nodes', 0)}</td></tr>
-    <tr><th>Edges</th><td>{summary.get('num_edges', 0)}</td></tr>
-    <tr><th>Entity Types</th><td>{summary.get('entity_types', 0)}</td></tr>
-    <tr><th>Relationship Types</th><td>{summary.get('relationship_types', 0)}</td></tr>
+    <tr><th>Nodes</th><td>{summary.get('total_entities', 0)}</td></tr>
+    <tr><th>Edges</th><td>{summary.get('total_relationships', 0)}</td></tr>
+    <tr><th>Entity Types</th><td>{len(summary.get('entity_counts', {}))}</td></tr>
+    <tr><th>Relationship Types</th><td>{len(summary.get('relationship_counts', {}))}</td></tr>
     </table></div>
     <div class="card"><h2>Quick Scan</h2>
     <form action="/scan" method="post">
@@ -107,7 +107,7 @@ def scan():
     chain_type = request.form.get("chain_type", "auto")
     if not query:
         return redirect(url_for("index"))
-    from agent import run_agent_answer
+    from osint_agent import run_agent_answer
     kg = get_kg()
     result = run_agent_answer(query, kg=kg)
     content = f"""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -14,6 +15,8 @@ from typing import Any
 
 import networkx as nx
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 # Sentence-transformers for real semantic embeddings
 _st_model = None

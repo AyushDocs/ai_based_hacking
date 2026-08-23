@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from knowledge_graph import OSINTKnowledgeGraph
+
+logger = logging.getLogger(__name__)
 
 
 def extract_from_whois(kg: OSINTKnowledgeGraph, whois_text: str, domain: str) -> dict:

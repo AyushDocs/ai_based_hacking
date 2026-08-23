@@ -1,6 +1,7 @@
 """Proxy Manager — Tor/SOCKS5/HTTP proxy configuration for all tools."""
 from __future__ import annotations
 
+import logging
 import os
 import socket
 import subprocess
@@ -9,6 +10,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass

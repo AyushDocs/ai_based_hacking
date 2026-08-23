@@ -32,7 +32,7 @@ class WatchRequest(BaseModel):
 def get_memory():
     global _agent_memory
     if _agent_memory is None:
-        from agent import get_memory as _gm
+        from osint_agent import get_memory as _gm
         _agent_memory = _gm()
     return _agent_memory
 
@@ -40,7 +40,7 @@ def get_memory():
 def get_kg():
     global _agent_kg
     if _agent_kg is None:
-        from agent import get_knowledge_graph as _gk
+        from osint_agent import get_knowledge_graph as _gk
         _agent_kg = _gk()
     return _agent_kg
 
@@ -52,7 +52,7 @@ def root():
 
 @app.get("/api/tools")
 def list_tools():
-    from tools import ALL_TOOLS
+    from osint_agent.phase import ALL_TOOLS
     from mcp_bridge import get_kali_tools_offline
     osint = [{"name": t.name, "description": t.description[:100]} for t in ALL_TOOLS]
     kali = [{"name": f"kali_{t.name}", "description": t.description[:100]} for t in get_kali_tools_offline()]
@@ -66,7 +66,7 @@ def start_scan(req: ScanRequest):
 
     def _run():
         try:
-            from agent import run_agent_answer
+            from osint_agent import run_agent_answer
             mem = get_memory()
             kg = get_kg()
             result = run_agent_answer(req.query, kg=kg)

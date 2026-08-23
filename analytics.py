@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 
 import networkx as nx
 import numpy as np
 
 from knowledge_graph import OSINTKnowledgeGraph
+
+logger = logging.getLogger(__name__)
 
 
 # 1. PAGERANK & CENTRALITY

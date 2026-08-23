@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -63,15 +66,15 @@ def _html_report(kg: Any, query: str = "", chain_results: list | None = None) ->
 <style>{REPORT_CSS}</style></head><body>
 <h1>OSINT Intelligence Report</h1>
 <div class="meta">
-  Generated: {now} | Query: {query or '(full graph)'} | Nodes: {summary.get('num_nodes', 0)} | Edges: {summary.get('num_edges', 0)}
+  Generated: {now} | Query: {query or '(full graph)'} | Nodes: {summary.get('total_entities', 0)} | Edges: {summary.get('total_relationships', 0)}
 </div>
 """
 
     # Executive summary
     html += '<div class="section"><h2>Executive Summary</h2>'
-    html += f"<p>Total entities: <strong>{summary.get('num_nodes', 0)}</strong> | "
-    html += f"Relationships: <strong>{summary.get('num_edges', 0)}</strong> | "
-    html += f"Entity types: <strong>{summary.get('entity_types', 0)}</strong></p>"
+    html += f"<p>Total entities: <strong>{summary.get('total_entities', 0)}</strong> | "
+    html += f"Relationships: <strong>{summary.get('total_relationships', 0)}</strong> | "
+    html += f"Entity types: <strong>{len(summary.get('entity_counts', {}))}</strong></p>"
 
     # Top risks
     if heatmap:
