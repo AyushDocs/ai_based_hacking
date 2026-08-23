@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver.server import MCPServer
 
 # ---------------------------------------------------------------------------
 # Setup
@@ -30,7 +30,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("kali-mcp")
 
-mcp = FastMCP(
+mcp = MCPServer(
     "kali-offensive",
     version="1.0.0",
 )
@@ -854,4 +854,5 @@ def list_wordlists(category: str = "all") -> str:
 
 if __name__ == "__main__":
     logger.info("Starting Kali MCP server on stdio...")
-    mcp.run()
+    import asyncio
+    asyncio.run(mcp.run_stdio_async())

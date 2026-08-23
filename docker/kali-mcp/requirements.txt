@@ -1,0 +1,4 @@
+mcp[cli]>=2.0
+pydantic
+fastapi>=0.115
+uvicorn>=0.34

@@ -143,7 +143,7 @@ class KaliMCPClient:
         # Verify MCP server starts
         result = subprocess.run(
             ["docker", "exec", CONTAINER_NAME, "python3", "-c",
-             "from mcp.server.fastmcp import FastMCP; print('OK')"],
+             "from mcp.server.mcpserver.server import MCPServer; print('OK')"],
             capture_output=True, text=True, timeout=15,
         )
         if "OK" in result.stdout:
@@ -178,21 +178,22 @@ class KaliMCPClient:
             return self._tools_cache
 
         # Run a Python script inside the container that imports the MCP server
-        # and calls list_tools via the FastMCP API
+        # and calls list_tools via the MCPServer API
         script = '''
 import json
 import sys
+import asyncio
 sys.path.insert(0, "/opt/kali-mcp")
 from mcp_server import mcp
 
 # Get tool list from the server
-tools = mcp._tool_manager.list_tools()
+tools = asyncio.run(mcp.list_tools())
 result = []
 for t in tools:
     result.append({
         "name": t.name,
         "description": t.description,
-        "input_schema": t.parameters if hasattr(t, "parameters") else {},
+        "input_schema": t.input_schema if hasattr(t, "input_schema") else {},
     })
 print(json.dumps(result))
 '''
@@ -219,22 +220,29 @@ print(json.dumps(result))
         if not self.is_connected():
             return "Error: Kali MCP container is not running. Call connect() first."
 
-        # Build a Python script that calls the tool
-        # Escape arguments for safe embedding
+        # Build a Python script that calls the tool via MCPServer API
         args_json = json.dumps(arguments)
         script = f'''
 import json
 import sys
+import asyncio
 sys.path.insert(0, "/opt/kali-mcp")
 from mcp_server import mcp
 
 tool_name = {json.dumps(name)}
 arguments = json.loads({json.dumps(args_json)})
 
-# Call the tool directly through the function registry
-tool_func = mcp._tool_manager._tools[tool_name].fn
-result = tool_func(**arguments)
-print(result)
+# Call the tool through MCPServer.call_tool
+result = asyncio.run(mcp.call_tool(tool_name, arguments))
+if result.is_error:
+    print(f"ERROR: {{result.content}}")
+else:
+    # Extract text from content
+    for c in result.content:
+        if hasattr(c, "text"):
+            print(c.text)
+        else:
+            print(c)
 '''
         try:
             result = subprocess.run(
